@@ -1,0 +1,20 @@
+# Chaves secretas (NUNCA publicar)
+secrets/
+*.pem
+.env
+.env.*
+
+# Netlify
+.netlify
+dist/
+
+# Node
+node_modules/
+npm-debug.log*
+
+# macOS
+.DS_Store
+
+# Apresentação (tem o link do app real) — só as fotos vão para o GitHub
+apresentacao/*.html
+apresentacao/*.pdf

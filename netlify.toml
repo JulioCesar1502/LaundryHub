@@ -1,0 +1,8 @@
+# Publicar: sh deploy.sh  (copia só os arquivos do site para dist/ e envia com as funções)
+[build]
+  publish = "dist"
+  functions = "netlify/functions"
+
+[functions]
+  node_bundler = "esbuild"
+  external_node_modules = ["firebase-admin"]

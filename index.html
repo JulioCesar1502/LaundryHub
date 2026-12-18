@@ -1,0 +1,76 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+    <title>LaundryHub</title>
+    <meta name="description" content="Live washer & dryer status and waitlists for the dorm.">
+    <meta name="theme-color" content="#eef3f4" media="(prefers-color-scheme: light)">
+    <meta name="theme-color" content="#0c1e24" media="(prefers-color-scheme: dark)">
+    <meta name="apple-mobile-web-app-capable" content="yes">
+    <meta name="mobile-web-app-capable" content="yes">
+    <meta name="apple-mobile-web-app-status-bar-style" content="default">
+    <meta name="apple-mobile-web-app-title" content="LaundryHub">
+    <link rel="manifest" href="manifest.webmanifest">
+    <link rel="icon" type="image/png" href="icon-192.png">
+    <link rel="apple-touch-icon" href="apple-touch-icon.png">
+    <link rel="preconnect" href="https://fonts.googleapis.com">
+    <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+    <link href="https://fonts.googleapis.com/css2?family=Atkinson+Hyperlegible+Next:wght@400;600;700;800&family=Doto:wght@700;900&display=swap" rel="stylesheet">
+    <script src="theme.js"></script>
+    <link rel="stylesheet" href="style.css">
+</head>
+<body>
+    <div class="app">
+        <header class="topbar">
+            <div class="brand">
+                <img src="icon-192.png" alt="" class="brand-logo" width="40" height="40">
+                <div>
+                    <h1>LaundryHub</h1>
+                    <p class="conn" id="conn-status"><span class="conn-dot"></span><span class="conn-text">Connecting…</span></p>
+                </div>
+            </div>
+            <div class="topbar-actions">
+                <button class="icon-btn" data-action="toggle-theme" aria-label="Toggle dark mode" title="Toggle dark mode">
+                    <svg viewBox="0 0 24 24" aria-hidden="true"><path class="icon-moon" d="M21 12.8A9 9 0 1 1 11.2 3a7 7 0 0 0 9.8 9.8z"/></svg>
+                </button>
+                <button class="icon-btn" data-action="open-menu" aria-label="Menu" title="Menu">
+                    <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M4 7h16M4 12h16M4 17h16"/></svg>
+                </button>
+            </div>
+        </header>
+
+        <nav class="dorm-switch" id="dorm-switch" role="tablist" aria-label="Choose dorm"></nav>
+
+        <section id="summary" class="summary" aria-live="polite"></section>
+
+        <main id="machines" class="machines"></main>
+
+        <section id="my-laundry" class="my-laundry" aria-live="polite"></section>
+
+        <section id="busy" class="busy" aria-label="Busy times"></section>
+
+        <footer class="app-footer">
+            <span>Made by JC</span>
+            <button class="link-btn" data-action="feedback-form">Send feedback</button>
+        </footer>
+    </div>
+
+    <div id="install-banner" class="install-banner" hidden></div>
+
+    <div class="sheet-backdrop" id="sheet-backdrop" data-action="close-sheet"></div>
+    <div class="sheet" id="sheet" role="dialog" aria-modal="true" aria-labelledby="sheet-title" tabindex="-1" aria-hidden="true">
+        <div class="sheet-handle" aria-hidden="true"></div>
+        <div class="sheet-body" id="sheet-body"></div>
+    </div>
+
+    <div id="toasts" class="toasts" aria-live="polite" aria-atomic="false"></div>
+    <div id="print-area" class="print-area" aria-hidden="true"></div>
+
+    <script src="https://www.gstatic.com/firebasejs/10.12.2/firebase-app-compat.js"></script>
+    <script src="https://www.gstatic.com/firebasejs/10.12.2/firebase-app-check-compat.js"></script>
+    <script src="https://www.gstatic.com/firebasejs/10.12.2/firebase-auth-compat.js"></script>
+    <script src="https://www.gstatic.com/firebasejs/10.12.2/firebase-firestore-compat.js"></script>
+    <script src="script.js"></script>
+</body>
+</html>

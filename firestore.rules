@@ -1,0 +1,474 @@
+rules_version = '2';
+
+// LaundryHub — regras de segurança do Firestore
+// Cole este arquivo em: Firebase Console → Firestore Database → Rules → Publish
+service cloud.firestore {
+  match /databases/{database}/documents {
+
+    // ───────────── Helpers ─────────────
+    function signedIn() {
+      return request.auth != null;
+    }
+
+    // Dono do app: o único que cadastra e remove outros admins
+    function isAppOwner() {
+      return signedIn() && request.auth.uid == 'cN9zoFELAchpL3l3tXCx9Y6KMx23';
+    }
+
+    function adminPath() {
+      return /databases/$(database)/documents/admins/$(request.auth.uid);
+    }
+
+    // Admin = usuário (login/senha) cujo UID existe na coleção /admins
+    // e que já trocou a senha provisória do primeiro acesso
+    function isAdmin() {
+      return signedIn()
+        && exists(adminPath())
+        && get(adminPath()).data.get('mustChangePassword', false) != true;
+    }
+
+    // Dormitório do admin: 'boys', 'girls' ou 'all' (sem o campo = todos, como o dono)
+    function adminDorm() {
+      return get(adminPath()).data.get('dorm', 'all');
+    }
+    function isFullAdmin() {
+      return isAdmin() && adminDorm() == 'all';
+    }
+    function isAdminOf(dorm) {
+      return isAdmin() && (adminDorm() == 'all' || adminDorm() == dorm);
+    }
+
+    function validText(v, maxLen) {
+      return v is string && v.size() > 0 && v.size() <= maxLen;
+    }
+
+    // ───────────── Admins ─────────────
+    // Cada usuário lê o próprio registro (para o app saber se é admin);
+    // só o dono vê a lista, cadastra e remove admins. Cada admin novo é de um
+    // dormitório (líder) ou dos dois.
+    // O admin novo nasce com mustChangePassword = true e só vira admin de
+    // verdade (isAdmin) depois de trocar a senha e desligar a marca.
+    match /admins/{uid} {
+      allow read: if signedIn() && (request.auth.uid == uid || (isAppOwner() && isAdmin()));
+
+      allow create: if isAppOwner() && isAdmin()
+        && uid != request.auth.uid
+        && request.resource.data.keys().hasOnly(['username', 'dorm', 'mustChangePassword', 'createdBy', 'createdAt'])
+        && request.resource.data.dorm in ['boys', 'girls', 'all']
+        && request.resource.data.username is string
+        && request.resource.data.username.size() >= 3
+        && request.resource.data.username.size() <= 20
+        && request.resource.data.username.matches('^[a-z0-9]+([._-][a-z0-9]+)*$')
+        && request.resource.data.mustChangePassword == true
+        && request.resource.data.createdBy == request.auth.uid
+        && request.resource.data.createdAt == request.time;
+
+      // Primeiro acesso: o próprio admin desliga a marca depois de trocar a senha
+      allow update: if signedIn() && request.auth.uid == uid
+        && resource.data.get('mustChangePassword', false) == true
+        && request.resource.data.diff(resource.data).affectedKeys().hasOnly(['mustChangePassword', 'passwordChangedAt'])
+        && request.resource.data.mustChangePassword == false
+        && request.resource.data.passwordChangedAt == request.time;
+
+      // O dono remove qualquer admin, menos ele mesmo
+      allow delete: if isAppOwner() && isAdmin() && uid != request.auth.uid;
+    }
+
+    // ───────────── Máquinas ─────────────
+    match /machines/{machineId} {
+      function oldData() { return resource.data; }
+      function newData() { return request.resource.data; }
+
+      // Horário de término calculado com o relógio do SERVIDOR
+      function endTime() {
+        return oldData().startTime + duration.value(oldData().durationMin, 'm');
+      }
+      function isFinished() {
+        return oldData().status == 'in-use' && endTime() <= request.time;
+      }
+      function isOwner() {
+        return oldData().status == 'in-use' && oldData().ownerUid == request.auth.uid;
+      }
+      function oldQ() { return oldData().get('queueCount', 0); }
+      function newQ() { return newData().get('queueCount', 0); }
+      function myQueuePath() {
+        return /databases/$(database)/documents/queue/$(machineId + '_' + request.auth.uid);
+      }
+
+      // Campos fixos (id, dorm, name, type) não podem mudar, e não pode haver campos extras
+      function shapeIsValid() {
+        return newData().keys().hasOnly(['id', 'dorm', 'name', 'type', 'status', 'user', 'room',
+                                         'ownerUid', 'startTime', 'durationMin', 'reported',
+                                         'queueCount', 'lastEvent', 'turnSince', 'turnKicked',
+                                         'note', 'noteBy', 'noteAt'])
+          && !newData().diff(oldData()).affectedKeys().hasAny(['id', 'dorm', 'name', 'type']);
+      }
+      function keeps(keys) {
+        return !newData().diff(oldData()).affectedKeys().hasAny(keys);
+      }
+      function noteKeys() { return ['note', 'noteBy', 'noteAt']; }
+
+      // ── VEZ DA FILA (15 min) ──
+      // turnSince = quando a vez do 1º da fila começou (máquina ficou livre, ou o 1º saiu).
+      // Passados 15 min com a máquina livre, o 1º perde o lugar e qualquer um pode ligar
+      // sem contar como furar fila.
+      // Nova vez: relógio zerado e ninguém tirado ainda
+      function turnRestarts() {
+        return newData().turnSince == request.time && newData().get('turnKicked', false) == false;
+      }
+      function graceOver() {
+        return oldData().status == 'available'
+          && oldData().get('turnSince', null) is timestamp
+          && oldData().turnSince + duration.value(15, 'm') <= request.time;
+      }
+
+      // Sessão limpa (usada ao liberar ou marcar como quebrada)
+      function sessionCleared() {
+        return newData().user == '' && newData().room == '' && newData().ownerUid == null
+          && newData().startTime == null && newData().durationMin == null && newData().reported == false;
+      }
+
+      // ── AUDITORIA ──
+      // Toda mudança precisa de um registro NOVO em /audit, criado no mesmo lote,
+      // feito por quem está logado e apontando para esta máquina. Sem registro, sem mudança.
+      function ev() {
+        return getAfter(/databases/$(database)/documents/audit/$(newData().lastEvent)).data;
+      }
+      function hasNewEvent() {
+        return newData().lastEvent is string
+          && newData().lastEvent != oldData().get('lastEvent', '')
+          && !exists(/databases/$(database)/documents/audit/$(newData().lastEvent))
+          && existsAfter(/databases/$(database)/documents/audit/$(newData().lastEvent))
+          && ev().machineId == machineId
+          && ev().actorUid == request.auth.uid;
+      }
+      // O registro tem que dizer a verdade sobre de quem era a roupa e quando o ciclo terminou
+      function evDescribesOldSession() {
+        return ev().ownerUid == oldData().ownerUid
+          && ev().ownerName == oldData().user
+          && ev().ownerRoom == oldData().room
+          && ev().endAt == (oldData().status == 'in-use' ? endTime() : null);
+      }
+
+      // Ligar: máquina livre → em uso, dono = quem está logado, horário do servidor
+      function isStart() {
+        let inQueue = exists(myQueuePath());
+        return oldData().status == 'available'
+          && newData().status == 'in-use'
+          && newData().ownerUid == request.auth.uid
+          && validText(newData().user, 40)
+          && validText(newData().room, 10)
+          && newData().startTime == request.time
+          && newData().durationMin is int
+          && newData().durationMin >= 1 && newData().durationMin <= 240
+          && newData().reported == false
+          && keeps(noteKeys()) && keeps(['turnSince', 'turnKicked'])
+          // quem estava na fila sai dela ao ligar
+          && (inQueue ? (newQ() == oldQ() - 1 && !existsAfter(myQueuePath())) : newQ() == oldQ())
+          && ev().type in ['start', 'line_cut']
+          // havia gente esperando e quem ligou nem estava na fila: é furar fila, obrigatoriamente
+          // (a não ser que o 1º já tenha perdido a vez: 15 min com a máquina livre)
+          && (oldQ() > 0 && !inQueue && !graceOver() ? ev().type == 'line_cut' : true)
+          && ev().actorName == newData().user
+          && ev().actorRoom == newData().room
+          && ev().ownerUid == request.auth.uid
+          && ev().durationMin == newData().durationMin;
+      }
+
+      // Liberar: o dono a qualquer momento; qualquer um depois que o ciclo terminou
+      function isRelease() {
+        return newData().status == 'available' && sessionCleared() && newQ() == oldQ()
+          && keeps(noteKeys())
+          // a vez do 1º da fila começa agora
+          && newData().get('turnSince', null) == request.time
+          && newData().get('turnKicked', false) == false
+          && (isOwner() || isFinished())
+          && evDescribesOldSession()
+          && ev().type == (isOwner() ? (isFinished() ? 'pickup' : 'stop_early') : 'emptied');
+      }
+
+      // Marcar como quebrada: só se estiver livre, terminada, ou se for o próprio dono
+      function isReportBroken() {
+        return newData().status == 'broken' && sessionCleared() && newQ() == oldQ()
+          && keeps(noteKeys()) && keeps(['turnSince', 'turnKicked'])
+          && (oldData().status == 'available' || isOwner() || isFinished())
+          && evDescribesOldSession()
+          && ev().type == 'report_broken';
+      }
+
+      // Avisar roupa esquecida: só muda "reported", e só 10+ min depois do fim
+      function isReportOverdue() {
+        return oldData().status == 'in-use'
+          && oldData().reported == false
+          && newData().reported == true
+          && newData().diff(oldData()).affectedKeys().hasOnly(['reported', 'lastEvent'])
+          && endTime() + duration.value(10, 'm') <= request.time
+          && evDescribesOldSession()
+          && ev().type == 'report_overdue';
+      }
+
+      // Entrar / sair da fila: só o contador, o registro e (às vezes) o início da vez mudam
+      function isQueueJoin() {
+        return newData().diff(oldData()).affectedKeys().hasOnly(['queueCount', 'lastEvent', 'turnSince', 'turnKicked'])
+          && newQ() == oldQ() + 1
+          && !exists(myQueuePath()) && existsAfter(myQueuePath())
+          // entrou numa fila vazia de máquina livre: a vez dele começa agora
+          && (keeps(['turnSince', 'turnKicked'])
+              || (oldData().status == 'available' && oldQ() == 0 && turnRestarts()))
+          && ev().type == 'queue_join';
+      }
+      function isQueueLeave() {
+        return newData().diff(oldData()).affectedKeys().hasOnly(['queueCount', 'lastEvent', 'turnSince', 'turnKicked'])
+          && newQ() == oldQ() - 1
+          && exists(myQueuePath()) && !existsAfter(myQueuePath())
+          // o 1º desistiu com a máquina livre: a vez do próximo começa agora
+          && (keeps(['turnSince', 'turnKicked'])
+              || (oldData().status == 'available' && turnRestarts()))
+          && ev().type == 'queue_leave';
+      }
+
+      // Perdeu a vez: 15 min com a máquina livre e o 1º não ligou. Qualquer pessoa logada
+      // pode tirá-lo da fila (o app faz isso sozinho). O registro diz quem saiu.
+      function isQueueExpire() {
+        let kicked = /databases/$(database)/documents/queue/$(machineId + '_' + ev().ownerUid);
+        return newData().diff(oldData()).affectedKeys().hasOnly(['queueCount', 'lastEvent', 'turnKicked'])
+          && newQ() == oldQ() - 1
+          && graceOver()
+          // só 1 pessoa perde a vez por vez (o app tira o 1º da fila)
+          && oldData().get('turnKicked', false) != true
+          && newData().turnKicked == true
+          && ev().type == 'queue_expired'
+          && ev().ownerUid is string
+          && exists(kicked) && !existsAfter(kicked);
+      }
+
+      // Recado da máquina: qualquer um escreve ou apaga; fica no log com o texto e o autor
+      function isNoteEdit() {
+        return newData().diff(oldData()).affectedKeys().hasOnly(['note', 'noteBy', 'noteAt', 'lastEvent'])
+          && newData().note is string && newData().note.size() <= 120
+          && newData().noteBy is string && newData().noteBy.size() <= 40
+          && newData().noteAt == request.time
+          && ev().type == 'note'
+          && ev().get('note', '') == newData().note;
+      }
+
+      // Ligar "por cima" de uma máquina que não está livre (troca de dono ou novo início)
+      function isTakeover() {
+        return newData().status == 'in-use'
+          && oldData().status != 'available'
+          && (newData().ownerUid != oldData().ownerUid || newData().startTime != oldData().startTime);
+      }
+
+      allow read: if signedIn();
+      // Criar/apagar máquinas: só admin dos dois dormitórios
+      allow create, delete: if isFullAdmin();
+      // Admin também é auditado e também só liga máquina livre.
+      // Líder de dormitório só tem poder de admin nas máquinas do dormitório dele.
+      allow update: if signedIn() && shapeIsValid() && hasNewEvent() && (
+          (isAdminOf(oldData().dorm) && !isTakeover() && ev().admin == true)
+          || isStart() || isRelease() || isReportBroken() || isReportOverdue()
+          || isQueueJoin() || isQueueLeave() || isQueueExpire() || isNoteEdit());
+    }
+
+    // ───────────── Filas ─────────────
+    // Um documento por pessoa por máquina: ID = "<machineId>_<uid>".
+    // Entrar/sair sempre atualiza o contador da máquina (que exige registro de auditoria).
+    match /queue/{entryId} {
+      function newMach() { return /databases/$(database)/documents/machines/$(request.resource.data.machineId); }
+      function oldMach() { return /databases/$(database)/documents/machines/$(resource.data.machineId); }
+
+      allow read: if signedIn();
+
+      allow create: if signedIn()
+        && request.resource.data.keys().hasOnly(['machineId', 'uid', 'user', 'room', 'joinedAt'])
+        && request.resource.data.uid == request.auth.uid
+        && request.resource.data.machineId is string
+        && entryId == request.resource.data.machineId + '_' + request.auth.uid
+        && exists(newMach())
+        && validText(request.resource.data.user, 40)
+        && validText(request.resource.data.room, 10)
+        && request.resource.data.joinedAt == request.time
+        && getAfter(newMach()).data.get('queueCount', 0) == get(newMach()).data.get('queueCount', 0) + 1;
+
+      allow update: if false;
+
+      // Perdeu a vez: a máquina está livre há 15+ min desde o início da vez, a pessoa já
+      // esperava quando a vez começou, e o registro "queue_expired" fala dela.
+      function isExpiredTurn() {
+        let m = get(oldMach()).data;
+        let after = getAfter(oldMach()).data;
+        let ev = getAfter(/databases/$(database)/documents/audit/$(after.lastEvent)).data;
+        return m.status == 'available'
+          && m.get('turnKicked', false) != true && after.turnKicked == true
+          && m.get('turnSince', null) is timestamp
+          && m.turnSince + duration.value(15, 'm') <= request.time
+          && resource.data.joinedAt <= m.turnSince
+          && ev.type == 'queue_expired'
+          && ev.ownerUid == resource.data.uid;
+      }
+
+      // Cada um só sai da própria fila; admin (do dormitório da máquina) pode remover qualquer um;
+      // qualquer um tira quem perdeu a vez. O contador desce junto (ou a máquina foi apagada no mesmo lote).
+      allow delete: if signedIn()
+        && (resource.data.uid == request.auth.uid || isExpiredTurn()
+            || isFullAdmin() || isAdminOf(get(oldMach()).data.dorm))
+        && (!existsAfter(oldMach())
+            || getAfter(oldMach()).data.get('queueCount', 0) == get(oldMach()).data.get('queueCount', 0) - 1);
+    }
+
+    // ───────────── Auditoria ─────────────
+    // Registro de tudo. Só pode ser criado junto com a mudança que ele descreve
+    // (a máquina passa a apontar para ele). Ninguém edita. Só é apagado depois de 7 dias.
+    match /audit/{eventId} {
+      function d() { return request.resource.data; }
+      function machAfter() { return getAfter(/databases/$(database)/documents/machines/$(d().machineId)).data; }
+      allow create: if signedIn()
+        && d().machineId is string
+        && d().keys().hasOnly(['type', 'machineId', 'machineName', 'dorm', 'actorUid', 'actorName', 'actorRoom',
+                               'ownerUid', 'ownerName', 'ownerRoom', 'endAt', 'durationMin', 'queueSize',
+                               'admin', 'at', 'note'])
+        && d().type in ['start', 'line_cut', 'pickup', 'stop_early', 'emptied', 'report_broken',
+                        'report_overdue', 'queue_join', 'queue_leave', 'queue_expired', 'note',
+                        'admin_fix', 'admin_release', 'admin_queue_remove', 'admin_setup']
+        && d().get('note', '') is string && d().get('note', '').size() <= 120
+        && (d().type.matches('admin_.*') ? isAdminOf(machAfter().dorm) : true)
+        && d().actorUid == request.auth.uid
+        && d().admin == isAdminOf(machAfter().dorm)
+        && d().dorm == machAfter().dorm
+        && d().at == request.time
+        && d().actorName is string && d().actorName.size() <= 40
+        && d().actorRoom is string && d().actorRoom.size() <= 10
+        && machAfter().lastEvent == eventId;
+      // Líder só lê o próprio dormitório (a consulta precisa filtrar por dorm)
+      allow read: if isAdminOf(resource.data.dorm);
+      allow update: if false;
+      // Limpeza: registros com mais de 7 dias podem ser apagados pelo admin do dormitório
+      allow delete: if isAdminOf(resource.data.dorm)
+        && resource.data.at < request.time - duration.value(7, 'd');
+    }
+
+    // ───────────── Chamar o 1º da fila ─────────────
+    // Um documento por pessoa (o ID é o uid de quem é chamado). Só dá para chamar quem
+    // está mesmo na fila daquela máquina, no máximo 1 vez a cada 2 min. Só a própria pessoa lê.
+    match /nudges/{uid} {
+      allow read: if signedIn() && request.auth.uid == uid;
+      allow create, update: if signedIn() && request.auth.uid != uid
+        && request.resource.data.keys().hasOnly(['machineId', 'fromName', 'at'])
+        && request.resource.data.machineId is string
+        && exists(/databases/$(database)/documents/queue/$(request.resource.data.machineId + '_' + uid))
+        && validText(request.resource.data.fromName, 40)
+        && request.resource.data.at == request.time
+        && (resource == null || resource.data.at + duration.value(2, 'm') <= request.time);
+      allow delete: if false;
+    }
+
+    // ───────────── Notificações com o app fechado (web push) ─────────────
+    // Cada celular guarda a própria inscrição (o ID é o uid). Só a própria pessoa grava.
+    // Quem lê e envia é a função do Netlify (conta de serviço, ignora estas regras).
+    match /pushSubs/{uid} {
+      allow read, delete: if signedIn() && request.auth.uid == uid;
+      allow create, update: if signedIn() && request.auth.uid == uid
+        && request.resource.data.keys().hasOnly(['endpoint', 'p256dh', 'auth', 'at'])
+        && request.resource.data.endpoint is string
+        && request.resource.data.endpoint.size() < 1000
+        && request.resource.data.endpoint.matches('https://(fcm[.]googleapis[.]com|updates[.]push[.]services[.]mozilla[.]com|web[.]push[.]apple[.]com|[a-z0-9.-]+[.]notify[.]windows[.]com)/.*')
+        && request.resource.data.p256dh is string && request.resource.data.p256dh.size() < 200
+        && request.resource.data.auth is string && request.resource.data.auth.size() < 100
+        && request.resource.data.at == request.time;
+    }
+
+    // Registro de notificações já enviadas (evita mandar 2 vezes). Só a função usa.
+    match /pushLog/{key} {
+      allow read, write: if false;
+    }
+
+    // ───────────── Feedback ─────────────
+    // Alunos só podem ENVIAR. Só admin lê e apaga.
+    match /feedback/{feedbackId} {
+      allow create: if isAdmin()
+        || (signedIn()
+            // Limite: 1 mensagem a cada 2 minutos por pessoa (ver /feedbackLimits)
+            && getAfter(/databases/$(database)/documents/feedbackLimits/$(request.auth.uid)).data.lastAt == request.time
+            && request.resource.data.keys().hasOnly(['type', 'author', 'msg', 'uid', 'createdAt'])
+            && request.resource.data.type in ['💡 Suggestion', '🐛 Bug', '🧺 Laundry Rule']
+            && validText(request.resource.data.author, 60)
+            && validText(request.resource.data.msg, 1000)
+            && request.resource.data.uid == request.auth.uid
+            && request.resource.data.createdAt == request.time);
+      allow read, delete: if isFullAdmin();
+      allow update: if false;
+    }
+
+    // Controle de frequência do feedback: gravado no mesmo lote que a mensagem
+    match /feedbackLimits/{uid} {
+      allow read: if signedIn() && request.auth.uid == uid;
+      allow create: if signedIn() && request.auth.uid == uid
+        && request.resource.data.keys().hasOnly(['lastAt'])
+        && request.resource.data.lastAt == request.time;
+      allow update: if signedIn() && request.auth.uid == uid
+        && request.resource.data.keys().hasOnly(['lastAt'])
+        && request.resource.data.lastAt == request.time
+        && resource.data.lastAt + duration.value(2, 'm') <= request.time;
+      allow delete: if isFullAdmin();
+    }
+
+    // ───────────── Estatísticas (horários de pico) ─────────────
+    // Um documento por dormitório com contagens por dia/hora em UTC ("u2h21" = terça, 21h UTC).
+    // O servidor calcula a célula a partir do horário REAL de início da máquina, e cada ciclo
+    // só pode ser contado uma vez (marca em /stats/{dorm}/starts/{máquina_inícioEmMs}).
+    match /stats/{dorm} {
+      function oldVal(k) { return resource == null ? 0 : resource.data.get(k, 0); }
+
+      function pad2(n) { return n < 10 ? '0' + string(n) : string(n); }
+
+      function validIncrement() {
+        let d = request.resource.data;
+        let k = d.last;
+        let mach = get(/databases/$(database)/documents/machines/$(d.lastMachine)).data;
+        let st = mach.startTime;
+        let expected = 'u' + string(st.dayOfWeek() % 7) + 'h' + pad2(st.hours());
+        let marker = /databases/$(database)/documents/stats/$(dorm)/starts/$(d.lastMachine + '_' + string(st.toMillis()));
+        return d.lastMachine is string
+          && mach.dorm == dorm
+          && mach.status == 'in-use'
+          && mach.ownerUid == request.auth.uid
+          && st + duration.value(5, 'm') > request.time
+          && k == expected
+          && d.get(k, 0) == oldVal(k) + 1
+          && d.total == oldVal('total') + 1
+          && (resource == null
+              ? d.keys().hasOnly([k, 'last', 'lastMachine', 'total'])
+              : d.diff(resource.data).affectedKeys().hasOnly([k, 'last', 'lastMachine', 'total']))
+          && !exists(marker)
+          && existsAfter(marker);
+      }
+
+      allow read: if signedIn();
+      allow create, update: if signedIn() && validIncrement();
+      allow delete: if isFullAdmin();
+
+      // Marca "este ciclo já foi contado": criada no mesmo lote que o +1, nunca alterada
+      match /starts/{startId} {
+        function markerOk() {
+          let m = getAfter(/databases/$(database)/documents/stats/$(dorm)).data.lastMachine;
+          let mach = get(/databases/$(database)/documents/machines/$(m)).data;
+          return m is string
+            && mach.ownerUid == request.auth.uid
+            && startId == m + '_' + string(mach.startTime.toMillis());
+        }
+        allow create: if signedIn() && request.resource.data.keys().size() == 0 && markerOk();
+        allow read, update: if false;
+        allow delete: if isFullAdmin();
+      }
+    }
+
+    // ───────────── Dados antigos ─────────────
+    // Documento antigo (tinha PINs em texto). Só admin pode ler/apagar, para migrar.
+    match /laundryhub/{docId} {
+      allow read, delete: if isFullAdmin();
+      allow create, update: if false;
+    }
+
+    // Todo o resto: bloqueado (padrão do Firestore)
+  }
+}

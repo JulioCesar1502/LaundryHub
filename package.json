@@ -1,0 +1,15 @@
+{
+  "name": "laundryhub",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "deploy": "sh deploy.sh"
+  },
+  "dependencies": {
+    "firebase-admin": "^13.10.0",
+    "web-push": "^3.6.7"
+  },
+  "devDependencies": {
+    "netlify-cli": "^27.29.0"
+  }
+}
